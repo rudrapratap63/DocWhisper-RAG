@@ -42,7 +42,7 @@ async def index_document(document_id: int):
             QdrantVectorStore.from_documents(
                 documents=chunks,
                 embedding=embeddings,
-                url="http://qdrant:6333",
+                url=settings.QDRANT_URL,
                 collection_name="user_documents",
             )
 
