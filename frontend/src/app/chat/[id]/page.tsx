@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useEffect, useRef, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter, useSearchParams } from "next/navigation";
 import ReactMarkdown from "react-markdown";
@@ -11,17 +11,18 @@ import {
   FileText,
   Loader2,
   Paperclip,
-  UploadCloud,
   User as UserIcon,
-  Sparkles,
 } from "lucide-react";
 
 import { useAuth, useUser } from "@clerk/nextjs";
 import { fetchApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+
+const BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+// ── Types ─────────────────────────────────────────────────────────────────────
 
 interface Citation {
   page_number: string;
@@ -51,10 +52,12 @@ interface UploadResponse {
   status: string;
 }
 
+// ── Component ─────────────────────────────────────────────────────────────────
+
 export default function ChatPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
 
-  const { isSignedIn, isLoaded } = useAuth();
+  const { isSignedIn, isLoaded, getToken } = useAuth();
   const { user } = useUser();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -66,20 +69,32 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
 
   const [input, setInput] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [isPolling, setIsPolling] = useState(false);
+
+  // ── SSE streaming state ───────────────────────────────────────────────────
+  // streamingContent holds the live text being typed out token-by-token.
+  // It starts as a zero-width space (\u200b) to immediately show the typing dots,
+  // then accumulates real tokens. When done it is cleared and the full AI
+  // message is inserted into the React Query cache.
+  const [streamingContent, setStreamingContent] = useState("");
+  const isStreaming = streamingContent.length > 0;
+
+  // For new-conversation flows the conversationId is only known after the POST
+  // response redirects us. We store it here so the navigation useEffect can
+  // open the stream once the route has settled.
+  const pendingStreamConvId = useRef<number | null>(null);
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-
   const queryClient = useQueryClient();
 
+  // ── Auth guard ─────────────────────────────────────────────────────────────
   useEffect(() => {
     if (isLoaded && !isSignedIn) {
       router.push("/sign-in");
     }
   }, [isLoaded, isSignedIn, router]);
 
-  const { getToken } = useAuth();
-
+  // ── Documents query (only used on /chat/new) ──────────────────────────────
   const { data: documents = [], isLoading: isDocumentsLoading } = useQuery<Document[]>({
     queryKey: ["documents"],
     queryFn: async () => {
@@ -90,6 +105,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     refetchInterval: isNew ? 3000 : false,
   });
 
+  // ── Chat history query (SSE replaces polling — no refetchInterval) ─────────
   const { data: chatHistory } = useQuery<ChatHistoryResponse>({
     queryKey: ["chat", conversationId],
     queryFn: async () => {
@@ -97,20 +113,14 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       return fetchApi(`/chats/${conversationId}`, { token: token || undefined });
     },
     enabled: !!conversationId && !!isSignedIn,
-    refetchInterval: isPolling ? 2000 : false,
   });
 
-  useEffect(() => {
-    if (chatHistory?.messages) {
-      const lastMessage = chatHistory.messages[chatHistory.messages.length - 1];
-      setIsPolling(!!lastMessage && lastMessage.role === "user");
-    }
-  }, [chatHistory]);
-
+  // ── Auto-scroll ────────────────────────────────────────────────────────────
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatHistory?.messages, isPolling]);
+  }, [chatHistory?.messages, streamingContent]);
 
+  // ── Textarea auto-resize ───────────────────────────────────────────────────
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
@@ -119,8 +129,132 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     textarea.style.height = `${nextHeight}px`;
   }, [input]);
 
+  // ── openStream: opens a fetch-based SSE connection for a conversation ──────
+  //
+  // We use fetch + ReadableStream instead of native EventSource because
+  // EventSource doesn't support custom headers (Authorization: Bearer ...).
+  //
+  // Flow:
+  //   1. Set streamingContent = "\u200b" → typing dots show immediately
+  //   2. Stream SSE lines from /chats/stream
+  //   3. On `event: token` → append to accumulated string + setState
+  //   4. On `event: done`  → write completed message into RQ cache, clear state
+  //
+  const openStream = useCallback(
+    async (convId: number) => {
+      setStreamingContent("\u200b"); // zero-width space → triggers typing indicator
 
-  
+      const token = await getToken();
+      const url = `${BASE_URL}/chats/stream?conversation_id=${convId}`;
+
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "text/event-stream",
+          },
+        });
+      } catch {
+        setStreamingContent("");
+        toast.error("Could not connect to stream");
+        return;
+      }
+
+      if (!response.ok || !response.body) {
+        setStreamingContent("");
+        toast.error("Stream connection failed");
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let accumulated = "";
+
+      // Called when the worker publishes the final DONE signal
+      const handleDone = (content: string, citations: Citation[]) => {
+        // Insert the full AI message directly into the RQ cache — no extra fetch
+        queryClient.setQueryData<ChatHistoryResponse>(["chat", convId], (old) => {
+          const newMsg: Message = {
+            id: Date.now(),
+            role: "ai",
+            content,
+            citations: citations.length > 0 ? citations : null,
+          };
+          if (!old) return { messages: [newMsg] };
+          return { ...old, messages: [...old.messages, newMsg] };
+        });
+        setStreamingContent("");
+        queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      };
+
+      // Parse the raw SSE buffer.
+      // SSE messages are separated by "\n\n". Each message can have:
+      //   event: token        ← a content token from the LLM
+      //   data: <text>
+      //
+      //   event: done         ← end of stream + citations JSON
+      //   data: {"done":true,"citations":[...]}
+      const processBuffer = (raw: string): string => {
+        const parts = raw.split("\n\n");
+        const remaining = parts.pop() ?? ""; // last chunk may be incomplete
+
+        for (const part of parts) {
+          const lines = part.split("\n");
+          let eventType = "token";
+          let dataLine = "";
+
+          for (const line of lines) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLine = line.slice(5).trim();
+          }
+
+          if (!dataLine) continue;
+
+          if (eventType === "token") {
+            accumulated += dataLine;
+            setStreamingContent(accumulated);
+          } else if (eventType === "done") {
+            try {
+              const parsed = JSON.parse(dataLine);
+              handleDone(accumulated, parsed.citations ?? []);
+            } catch {
+              handleDone(accumulated, []);
+            }
+          }
+        }
+
+        return remaining;
+      };
+
+      // Read chunks until the stream closes
+      (async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            buffer = processBuffer(buffer);
+          }
+        } catch {
+          // Client navigated away or connection was dropped — clean up quietly
+          setStreamingContent("");
+        }
+      })();
+    },
+    [getToken, queryClient]
+  );
+
+  // ── When /new redirects to /chat/:id, open the pending stream ─────────────
+  useEffect(() => {
+    if (!isNew && conversationId && pendingStreamConvId.current === conversationId) {
+      pendingStreamConvId.current = null;
+      openStream(conversationId);
+    }
+  }, [isNew, conversationId, openStream]);
+
+  // ── Upload mutation ────────────────────────────────────────────────────────
   const uploadMutation = useMutation({
     mutationFn: async (formData: FormData) => {
       const token = await getToken();
@@ -143,23 +277,24 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     },
   });
 
+  // ── Send mutation ──────────────────────────────────────────────────────────
   const sendMutation = useMutation({
     onMutate: async (messageText: string) => {
       setInput("");
-      setIsPolling(true);
 
-      if (!isNew) {
+      if (!isNew && conversationId) {
+        // Optimistically add the user bubble immediately
         await queryClient.cancelQueries({ queryKey: ["chat", conversationId] });
         const previousChat = queryClient.getQueryData<ChatHistoryResponse>(["chat", conversationId]);
-        const optimisticMessage: Message = {
+        const optimisticMsg: Message = {
           id: Date.now(),
           role: "user",
           content: messageText,
           citations: null,
         };
         queryClient.setQueryData<ChatHistoryResponse>(["chat", conversationId], (old) => {
-          if (!old) return { messages: [optimisticMessage] };
-          return { ...old, messages: [...old.messages, optimisticMessage] };
+          if (!old) return { messages: [optimisticMsg] };
+          return { ...old, messages: [...old.messages, optimisticMsg] };
         });
         return { previousChat };
       }
@@ -177,54 +312,54 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["conversations"] });
+
       if (isNew && data.conversation_id) {
+        // Park the conv ID — the navigation useEffect will pick it up once the
+        // route has settled on /chat/:id and open the SSE stream.
+        pendingStreamConvId.current = data.conversation_id;
         router.replace(`/chat/${data.conversation_id}`);
+      } else if (conversationId) {
+        openStream(conversationId);
       }
     },
-    onError: (error: any, _variables, context) => {
+    onError: (error: any, _vars, context: any) => {
       toast.error(error.message || "Failed to send message");
-      setIsPolling(false);
+      setStreamingContent("");
       if (context?.previousChat) {
         queryClient.setQueryData(["chat", conversationId], context.previousChat);
       }
     },
   });
 
+  // ── Handlers ───────────────────────────────────────────────────────────────
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sendMutation.isPending || (isNew && !selectedDocumentId)) return;
+    if (!input.trim() || sendMutation.isPending || isStreaming || (isNew && !selectedDocumentId)) return;
     sendMutation.mutate(input);
   };
 
   const handleUpload = (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      toast.error("File size should be under 10MB");
-      return;
-    }
-    if (file.type !== "application/pdf") {
-      toast.error("Only PDF files are allowed");
-      return;
-    }
-    const formData = new FormData();
-    formData.append("file", file);
-    uploadMutation.mutate(formData);
+    if (file.size > 10 * 1024 * 1024) return void toast.error("File size should be under 10MB");
+    if (file.type !== "application/pdf") return void toast.error("Only PDF files are allowed");
+    const fd = new FormData();
+    fd.append("file", file);
+    uploadMutation.mutate(fd);
   };
 
   const chooseDocument = (docId: number) => {
     router.replace(`/chat/new?documentId=${docId}`);
   };
 
-  const selectedDocument = documents.find((doc) => doc.id === selectedDocumentId);
+  const selectedDocument = documents.find((d) => d.id === selectedDocumentId);
   const messages = chatHistory?.messages || [];
 
-/* ─── Document Selection Screen ─────────────────────────────────── */
+/* ─── Document Selection Screen ─────────────────────────────────────────── */
   if (isNew && !selectedDocumentId) {
     return (
       <div className="relative h-full overflow-y-auto bg-background">
         <div className="mx-auto w-full max-w-2xl space-y-8 p-6 md:p-10">
-          {/* Header */}
           <div className="space-y-3">
             <h1 className="text-2xl md:text-3xl font-bold text-foreground font-heading">
               New conversation
@@ -234,7 +369,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
             </p>
           </div>
 
-          {/* Upload Section */}
+          {/* Upload */}
           <div className="rounded-lg border border-border p-5">
             <h2 className="text-sm font-medium text-foreground mb-4">Upload PDF</h2>
             <form onSubmit={handleUpload} className="space-y-4">
@@ -253,7 +388,6 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                   className="hidden"
                 />
               </label>
-
               <button
                 type="submit"
                 disabled={!file || uploadMutation.isPending}
@@ -265,19 +399,15 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                 )}
               >
                 {uploadMutation.isPending ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Uploading…
-                  </>
+                  <><Loader2 className="w-4 h-4 animate-spin" />Uploading…</>
                 ) : "Upload PDF"}
               </button>
             </form>
           </div>
 
-          {/* Existing Documents */}
+          {/* Existing documents */}
           <div className="rounded-lg border border-border p-5">
             <h2 className="text-sm font-medium text-foreground mb-4">Existing documents</h2>
-
             {isDocumentsLoading ? (
               <div className="space-y-2">
                 {[1, 2, 3].map((i) => (
@@ -335,10 +465,10 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
           </div>
         </div>
       </div>
-);
+    );
   }
 
-/* ─── Chat Screen ────────────────────────────────────────────────── */
+/* ─── Chat Screen ────────────────────────────────────────────────────────── */
   const canSend = input.trim().length > 0;
 
   return (
@@ -356,7 +486,9 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       {/* Messages */}
       <main className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-2xl space-y-6 px-4 py-8 pb-36">
-          {messages.length === 0 && !isPolling && (
+
+          {/* Empty state */}
+          {messages.length === 0 && !isStreaming && (
             <div className="flex flex-col items-center justify-center mt-20 gap-4 text-center">
               <div className="w-12 h-12 rounded-lg bg-primary/5 border border-border flex items-center justify-center">
                 <Bot className="w-6 h-6 text-foreground" />
@@ -368,6 +500,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
             </div>
           )}
 
+          {/* Persisted messages */}
           {messages.map((msg) => (
             <div
               key={msg.id}
@@ -387,11 +520,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                       ? "rounded-lg rounded-br-sm bg-primary text-primary-foreground px-3.5 py-2.5"
                       : "rounded-lg rounded-bl-sm border border-border px-3.5 py-2.5 text-foreground"
                   )}
-                  style={
-                    msg.role !== "user"
-                      ? { background: "var(--muted)" }
-                      : undefined
-                  }
+                  style={msg.role !== "user" ? { background: "var(--muted)" } : undefined}
                 >
                   {msg.role === "user" ? (
                     <p className="whitespace-pre-wrap">{msg.content}</p>
@@ -424,25 +553,35 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
             </div>
           ))}
 
-          {isPolling && (
-            <div className="flex gap-3">
+          {/* ── Live streaming bubble ── */}
+          {isStreaming && (
+            <div className="flex gap-3 justify-start">
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/5 border border-border">
                 <Bot className="h-4 w-4 text-foreground" />
               </div>
-              <div
-                className="flex items-center gap-2 rounded-lg rounded-bl-sm border border-border px-3.5 py-2.5"
-                style={{ background: "var(--muted)" }}
-              >
-                <span className="flex gap-1">
-                  {[0, 1, 2].map((i) => (
-                    <span
-                      key={i}
-                      className="w-1.5 h-1.5 rounded-full bg-primary animate-bounce"
-                      style={{ animationDelay: `${i * 0.15}s`, animationDuration: "0.8s" }}
-                    />
-                  ))}
-                </span>
-                <span className="text-sm text-muted-foreground">Thinking…</span>
+              <div className="flex max-w-[80%] flex-col items-start">
+                <div
+                  className="rounded-lg rounded-bl-sm border border-border px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
+                  style={{ background: "var(--muted)" }}
+                >
+                  {/* Typing dots while waiting for first real token */}
+                  {streamingContent === "\u200b" ? (
+                    <span className="flex gap-1 py-1">
+                      {[0, 1, 2].map((i) => (
+                        <span
+                          key={i}
+                          className="w-1.5 h-1.5 rounded-full bg-primary animate-bounce"
+                          style={{ animationDelay: `${i * 0.15}s`, animationDuration: "0.8s" }}
+                        />
+                      ))}
+                    </span>
+                  ) : (
+                    // Render markdown live as tokens arrive
+                    <div className="prose prose-sm max-w-none prose-p:leading-6 prose-pre:rounded-md prose-code:text-primary prose-code:bg-primary/10 prose-code:px-1 prose-code:rounded">
+                      <ReactMarkdown>{streamingContent}</ReactMarkdown>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -457,16 +596,12 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
           <form onSubmit={handleSend}>
             <div
               className="rounded-lg border bg-background transition-colors"
-              style={{
-                borderColor: canSend ? "var(--primary)" : "var(--border)",
-              }}
+              style={{ borderColor: canSend ? "var(--primary)" : "var(--border)" }}
             >
               <Textarea
                 ref={textareaRef}
                 placeholder={
-                  isNew && !selectedDocumentId
-                    ? "Select a document first…"
-                    : "Message DocWhisper…"
+                  isNew && !selectedDocumentId ? "Select a document first…" : "Message DocWhisper…"
                 }
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -477,7 +612,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                   }
                 }}
                 className="min-h-[52px] w-full resize-none border-none bg-transparent px-4 pt-3 pb-2 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:ring-0"
-                disabled={sendMutation.isPending || (isNew && !selectedDocumentId)}
+                disabled={sendMutation.isPending || isStreaming || (isNew && !selectedDocumentId)}
                 style={{ maxHeight: 160 }}
               />
 
@@ -493,15 +628,15 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
 
                 <button
                   type="submit"
-                  disabled={!canSend || sendMutation.isPending || isPolling || (isNew && !selectedDocumentId)}
+                  disabled={!canSend || sendMutation.isPending || isStreaming || (isNew && !selectedDocumentId)}
                   className={cn(
                     "flex h-8 w-8 items-center justify-center rounded-md transition-colors",
-                    canSend && !isPolling
+                    canSend && !isStreaming
                       ? "bg-primary text-primary-foreground hover:opacity-90"
                       : "bg-muted text-muted-foreground/50 cursor-not-allowed"
                   )}
                 >
-                  {isPolling ? (
+                  {isStreaming ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
                     <ArrowUpIcon className="h-4 w-4" />
