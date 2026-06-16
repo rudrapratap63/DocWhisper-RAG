@@ -1,13 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Role, User
 from app.api.deps import get_current_user, get_db
 from app.db.models import Conversation, ChatMessage
 
-from app.core.queue import queue
+from app.core.queue import queue, redis_client
 from app.worker.tasks import process_chat
 from app.schemas.chat_schema import ChatRequest, ChatHistoryResponse, MessageResponse
+from app.services.stream_generator import stream_generator
 
 router = APIRouter(prefix="/chats", tags=["Chats"])
 
@@ -40,7 +42,7 @@ async def send_message(
         result = await db.execute(stmt)
         user_conversation = result.scalars().first()
         if not user_conversation:
-            raise HTTPException(502, "server error")
+            raise HTTPException(404, "Conversation not found")
         if user_conversation.user_id != current_user.id:
             raise HTTPException(403, "user not have access to this conversation")
         
@@ -78,6 +80,18 @@ async def send_message(
         "conversation_id": active_conversation_id, 
         "message": "AI is thinking...",
     }
+    
+@router.get("/stream")
+async def get_stream_response(conversation_id: str, request: Request):
+    return StreamingResponse(
+        stream_generator(conversation_id, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",          # prevent browser/CDN caching
+            "X-Accel-Buffering": "no",            # disable nginx buffering
+            "Connection": "keep-alive",
+        },
+    )
 
 @router.get("/{conversation_id}", response_model=ChatHistoryResponse)
 async def get_chat_history(

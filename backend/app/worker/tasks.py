@@ -1,4 +1,6 @@
 import os
+import json
+import asyncio
 import tempfile
 from typing import Sequence
 
@@ -7,10 +9,11 @@ from qdrant_client import models
 from langchain_qdrant import QdrantVectorStore
 from langchain_huggingface import HuggingFaceEmbeddings
 from app.core.supabase import supabase
-from app.db.models import ChatMessage, Document, Status
+from app.db.models import ChatMessage, Document, Status, Role
 from app.api.deps import get_db
 from app.services.document_parser import load_and_chunk_document
 from app.core.config import settings
+from app.core.queue import sync_redis_client
 from openai.types.chat import ChatCompletionMessageParam
 
 embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-l6-v2")
@@ -62,13 +65,33 @@ async def index_document(document_id: int):
                 os.remove(tmp_file_path)  # type: ignore
 
 
-async def process_chat(
+async def _save_ai_message(conversation_id: int, ai_content: str, citations_data: list):
+    """Async helper to save the completed AI message to the database."""
+    async for db in get_db():
+        ai_msg = ChatMessage(
+            conversation_id=conversation_id,
+            content=ai_content,
+            role=Role.AI,
+            citations=citations_data,
+        )
+        db.add(ai_msg)
+        await db.commit()
+
+
+def process_chat(
     query: str,
     current_user_id: int,
     target_doc_id: int,
     chat_history: Sequence[dict],
     conversation_id: int,
 ):
+    """
+    RQ worker task — must be a plain synchronous function.
+    Uses sync_redis_client for pub/sub publishing.
+    Wraps async DB save in asyncio.run().
+    """
+    channel_name = f"stream:{conversation_id}"
+
     vector_store = QdrantVectorStore.from_existing_collection(
         collection_name="user_documents", embedding=embeddings, url=settings.QDRANT_URL
     )
@@ -92,11 +115,19 @@ async def process_chat(
         ),
     )
     print("search_results: ", search_results)
-    
+
     if not search_results:
         ai_content = "I'm sorry, but I couldn't find any information about that in the uploaded document."
         citations_data = []
         print(f"🤖: {ai_content}")
+
+        # Publish the fallback message as a single token so the client receives it
+        sync_redis_client.publish(channel_name, ai_content)
+
+        # Publish DONE signal — no citations
+        done_payload = json.dumps({"done": True, "citations": []})
+        sync_redis_client.publish(channel_name, done_payload)
+
     else:
         context = "\n\n\n".join(
             [
@@ -105,6 +136,7 @@ async def process_chat(
             ]
         )
         print("\n\ncontext: ", context)
+
         SYSTEM_PROMPT = f"""
             You are a strictly context-bound Document Intelligence Assistant. Your task is to synthesize answers based ONLY on the information provided in the "Context Provided" section.
 
@@ -129,28 +161,37 @@ async def process_chat(
         for msg in chat_history:
             role_name = "assistant" if msg["role"] == "ai" else msg["role"]
             formatted_messages.append({"role": role_name, "content": msg["content"]})
-
         formatted_messages.append({"role": "user", "content": query})
+
+        # Stream tokens from Groq and publish each one to Valkey
         response = client.chat.completions.create(
             model="llama-3.3-70b-versatile",
             messages=formatted_messages,
+            stream=True,
         )
 
-        ai_content = response.choices[0].message.content
+        ai_content = ""
+        for chunk in response:
+            token = chunk.choices[0].delta.content or ""
+            if token:
+                sync_redis_client.publish(channel_name, token)
+                ai_content += token
+
         print(f"🤖: {ai_content}")
 
         citations_data = [
-            {"page_number": result.metadata.get("page_label"), "source": result.metadata.get("source")}
+            {
+                "page_number": result.metadata.get("page_label"),
+                "source": result.metadata.get("source"),
+            }
             for result in search_results
         ]
 
-    from app.db.models import Role
+        # Publish DONE signal with citations so the SSE connection closes cleanly
+        done_payload = json.dumps({"done": True, "citations": citations_data})
+        sync_redis_client.publish(channel_name, done_payload)
 
-    async for db in get_db():
-        ai_msg = ChatMessage(
-            conversation_id=conversation_id, content=ai_content, role=Role.AI, citations=citations_data
-        )
-        db.add(ai_msg)
-        await db.commit()
+    # Save the complete AI response to the database
+    asyncio.run(_save_ai_message(conversation_id, ai_content, citations_data))
 
     return ai_content
