@@ -6,10 +6,11 @@ from app.db.models import Role, User
 from app.api.deps import get_current_user, get_db
 from app.db.models import Conversation, ChatMessage
 
-from app.core.queue import queue, redis_client
-from app.worker.tasks import process_chat
+from app.core.queue import sync_redis_client
 from app.schemas.chat_schema import ChatRequest, ChatHistoryResponse, MessageResponse
 from app.services.stream_generator import stream_generator
+
+import json
 
 router = APIRouter(prefix="/chats", tags=["Chats"])
 
@@ -66,15 +67,23 @@ async def send_message(
     
     chat_history = [{"role": msg.role.value, "content": msg.content} for msg in reversed(chat_history_db)]
 
-    queue.enqueue(
-        process_chat,
-        query=request.message,
-        current_user_id=current_user.id,
-        target_doc_id=target_doc_id,
-        chat_history=chat_history,
-        conversation_id=active_conversation_id,
-        job_timeout=3600
-    )
+    # ── Store the pending job info in Redis ───────────────────────────────────
+    # We do NOT enqueue the RQ job here.  The /stream endpoint will subscribe
+    # to the pub/sub channel FIRST, then enqueue the job.  This eliminates the
+    # race condition where the worker could finish publishing tokens before the
+    # API has subscribed.
+    pending_key = f"pending_job:{active_conversation_id}"
+    job_payload = json.dumps({
+        "query": request.message,
+        "current_user_id": current_user.id,
+        "target_doc_id": target_doc_id,
+        "chat_history": chat_history,
+        "conversation_id": active_conversation_id,
+    })
+    # Store with a 60-second TTL — if the stream is never opened, the key
+    # expires automatically so we don't leak memory.
+    sync_redis_client.setex(pending_key, 60, job_payload)
+
     return {
         "status": "processing",
         "conversation_id": active_conversation_id, 
@@ -87,8 +96,8 @@ async def get_stream_response(conversation_id: str, request: Request):
         stream_generator(conversation_id, request),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",          # prevent browser/CDN caching
-            "X-Accel-Buffering": "no",            # disable nginx buffering
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },
     )

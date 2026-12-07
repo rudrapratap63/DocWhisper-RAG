@@ -52,6 +52,11 @@ interface UploadResponse {
   status: string;
 }
 
+// ── Typing animation speed (characters per frame at ~60fps) ──────────────────
+// This controls how many characters are rendered per animation frame.
+// 3 chars/frame × 60fps ≈ 180 chars/second — feels like fast, fluid typing.
+const CHARS_PER_FRAME = 3;
+
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export default function ChatPage({ params }: { params: Promise<{ id: string }> }) {
@@ -70,17 +75,36 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const [input, setInput] = useState("");
   const [file, setFile] = useState<File | null>(null);
 
-  // ── SSE streaming state ───────────────────────────────────────────────────
-  // streamingContent holds the live text being typed out token-by-token.
-  // It starts as a zero-width space (\u200b) to immediately show the typing dots,
-  // then accumulates real tokens. When done it is cleared and the full AI
-  // message is inserted into the React Query cache.
-  const [streamingContent, setStreamingContent] = useState("");
-  const isStreaming = streamingContent.length > 0;
+  // ── Streaming state ───────────────────────────────────────────────────────
+  //
+  // How the typing animation works:
+  //
+  //   Network tokens arrive → pushed into `tokenBufferRef` (a plain string)
+  //   requestAnimationFrame loop → reads CHARS_PER_FRAME chars from the buffer
+  //   each frame → updates `displayedContent` (what the user sees)
+  //   when buffer is empty AND stream is done → finalize message into RQ cache
+  //
+  // This decouples network timing from display timing.  Even if ALL tokens
+  // arrive in one TCP packet, the user sees them typed out smoothly.
 
-  // For new-conversation flows the conversationId is only known after the POST
-  // response redirects us. We store it here so the navigation useEffect can
-  // open the stream once the route has settled.
+  const [displayedContent, setDisplayedContent] = useState("");
+  const [isStreamActive, setIsStreamActive] = useState(false);
+
+  // The full accumulated text from the network (may be ahead of displayedContent)
+  const tokenBufferRef = useRef("");
+  // How many chars of tokenBufferRef have been rendered so far
+  const renderedCharsRef = useRef(0);
+  // Whether the SSE stream has ended (done event received)
+  const streamDoneRef = useRef(false);
+  // Citations received with the done event
+  const citationsRef = useRef<Citation[]>([]);
+  // The conversation ID for the active stream
+  const streamConvIdRef = useRef<number | null>(null);
+  // requestAnimationFrame handle
+  const rafRef = useRef<number | null>(null);
+
+  const isStreaming = isStreamActive || displayedContent.length > 0;
+
   const pendingStreamConvId = useRef<number | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -94,7 +118,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     }
   }, [isLoaded, isSignedIn, router]);
 
-  // ── Documents query (only used on /chat/new) ──────────────────────────────
+  // ── Documents query (only on /chat/new) ────────────────────────────────────
   const { data: documents = [], isLoading: isDocumentsLoading } = useQuery<Document[]>({
     queryKey: ["documents"],
     queryFn: async () => {
@@ -105,7 +129,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     refetchInterval: isNew ? 3000 : false,
   });
 
-  // ── Chat history query (SSE replaces polling — no refetchInterval) ─────────
+  // ── Chat history query ─────────────────────────────────────────────────────
   const { data: chatHistory } = useQuery<ChatHistoryResponse>({
     queryKey: ["chat", conversationId],
     queryFn: async () => {
@@ -118,7 +142,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   // ── Auto-scroll ────────────────────────────────────────────────────────────
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatHistory?.messages, streamingContent]);
+  }, [chatHistory?.messages, displayedContent]);
 
   // ── Textarea auto-resize ───────────────────────────────────────────────────
   useEffect(() => {
@@ -129,20 +153,80 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     textarea.style.height = `${nextHeight}px`;
   }, [input]);
 
-  // ── openStream: opens a fetch-based SSE connection for a conversation ──────
+  // ── Typing animation loop ─────────────────────────────────────────────────
   //
-  // We use fetch + ReadableStream instead of native EventSource because
-  // EventSource doesn't support custom headers (Authorization: Bearer ...).
+  // Runs via requestAnimationFrame.  Each frame it reads up to CHARS_PER_FRAME
+  // characters from the token buffer and updates the displayed text.  This
+  // creates a smooth typing effect regardless of network timing.
   //
-  // Flow:
-  //   1. Set streamingContent = "\u200b" → typing dots show immediately
-  //   2. Stream SSE lines from /chats/stream
-  //   3. On `event: token` → append to accumulated string + setState
-  //   4. On `event: done`  → write completed message into RQ cache, clear state
-  //
+  const startTypingAnimation = useCallback(() => {
+    if (rafRef.current !== null) return; // already running
+
+    const tick = () => {
+      const fullText = tokenBufferRef.current;
+      const currentPos = renderedCharsRef.current;
+      const remaining = fullText.length - currentPos;
+
+      if (remaining > 0) {
+        // Render the next batch of characters
+        const nextPos = Math.min(currentPos + CHARS_PER_FRAME, fullText.length);
+        renderedCharsRef.current = nextPos;
+        setDisplayedContent(fullText.slice(0, nextPos));
+        rafRef.current = requestAnimationFrame(tick);
+      } else if (streamDoneRef.current) {
+        // Stream ended AND we've rendered everything — finalize
+        rafRef.current = null;
+        const convId = streamConvIdRef.current;
+        const finalContent = tokenBufferRef.current;
+        const citations = citationsRef.current;
+
+        // Insert the completed message into the React Query cache
+        if (convId) {
+          queryClient.setQueryData<ChatHistoryResponse>(["chat", convId], (old) => {
+            const newMsg: Message = {
+              id: Date.now(),
+              role: "ai",
+              content: finalContent,
+              citations: citations.length > 0 ? citations : null,
+            };
+            if (!old) return { messages: [newMsg] };
+            return { ...old, messages: [...old.messages, newMsg] };
+          });
+        }
+
+        // Clean up
+        setDisplayedContent("");
+        setIsStreamActive(false);
+        tokenBufferRef.current = "";
+        renderedCharsRef.current = 0;
+        streamDoneRef.current = false;
+        citationsRef.current = [];
+        streamConvIdRef.current = null;
+        queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      } else {
+        // Buffer exhausted but stream hasn't ended — wait for more tokens
+        // Use a short timeout instead of rAF to avoid burning CPU
+        rafRef.current = window.setTimeout(() => {
+          rafRef.current = null;
+          startTypingAnimation();
+        }, 50) as unknown as number;
+      }
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+  }, [queryClient]);
+
+  // ── openStream: fetch-based SSE connection ─────────────────────────────────
   const openStream = useCallback(
     async (convId: number) => {
-      setStreamingContent("\u200b"); // zero-width space → triggers typing indicator
+      // Reset state for new stream
+      tokenBufferRef.current = "";
+      renderedCharsRef.current = 0;
+      streamDoneRef.current = false;
+      citationsRef.current = [];
+      streamConvIdRef.current = convId;
+      setIsStreamActive(true);
+      setDisplayedContent("\u200b"); // zero-width space → shows typing dots
 
       const token = await getToken();
       const url = `${BASE_URL}/chats/stream?conversation_id=${convId}`;
@@ -156,49 +240,27 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
           },
         });
       } catch {
-        setStreamingContent("");
+        setIsStreamActive(false);
+        setDisplayedContent("");
         toast.error("Could not connect to stream");
         return;
       }
 
       if (!response.ok || !response.body) {
-        setStreamingContent("");
+        setIsStreamActive(false);
+        setDisplayedContent("");
         toast.error("Stream connection failed");
         return;
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
-      let accumulated = "";
+      let sseBuffer = "";
 
-      // Called when the worker publishes the final DONE signal
-      const handleDone = (content: string, citations: Citation[]) => {
-        // Insert the full AI message directly into the RQ cache — no extra fetch
-        queryClient.setQueryData<ChatHistoryResponse>(["chat", convId], (old) => {
-          const newMsg: Message = {
-            id: Date.now(),
-            role: "ai",
-            content,
-            citations: citations.length > 0 ? citations : null,
-          };
-          if (!old) return { messages: [newMsg] };
-          return { ...old, messages: [...old.messages, newMsg] };
-        });
-        setStreamingContent("");
-        queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      };
-
-      // Parse the raw SSE buffer.
-      // SSE messages are separated by "\n\n". Each message can have:
-      //   event: token        ← a content token from the LLM
-      //   data: <text>
-      //
-      //   event: done         ← end of stream + citations JSON
-      //   data: {"done":true,"citations":[...]}
-      const processBuffer = (raw: string): string => {
+      // Parse SSE events from raw text
+      const processSSEBuffer = (raw: string): string => {
         const parts = raw.split("\n\n");
-        const remaining = parts.pop() ?? ""; // last chunk may be incomplete
+        const remaining = parts.pop() ?? "";
 
         for (const part of parts) {
           const lines = part.split("\n");
@@ -212,47 +274,75 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
 
           if (!dataLine) continue;
 
+          // Note: we use substring(5) instead of slice(5).trim() to preserve leading spaces if data is raw.
+          // However, now the backend sends JSON for both token and done events.
+          const payloadStr = dataLine;
+
           if (eventType === "token") {
-            accumulated += dataLine;
-            setStreamingContent(accumulated);
+            try {
+              const parsed = JSON.parse(payloadStr);
+              if (parsed.token) {
+                tokenBufferRef.current += parsed.token;
+              }
+            } catch {
+              // Fallback for raw text just in case
+              tokenBufferRef.current += payloadStr;
+            }
           } else if (eventType === "done") {
             try {
-              const parsed = JSON.parse(dataLine);
-              handleDone(accumulated, parsed.citations ?? []);
+              const parsed = JSON.parse(payloadStr);
+              citationsRef.current = parsed.citations ?? [];
             } catch {
-              handleDone(accumulated, []);
+              citationsRef.current = [];
             }
+            streamDoneRef.current = true;
           }
         }
 
         return remaining;
       };
 
-      // Read chunks until the stream closes
+      // Start the typing animation loop
+      startTypingAnimation();
+
+      // Read network chunks and feed them into the SSE parser
       (async () => {
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            buffer = processBuffer(buffer);
+            sseBuffer += decoder.decode(value, { stream: true });
+            sseBuffer = processSSEBuffer(sseBuffer);
+          }
+          // If the stream ended without a done event, mark it done
+          if (!streamDoneRef.current) {
+            streamDoneRef.current = true;
           }
         } catch {
-          // Client navigated away or connection was dropped — clean up quietly
-          setStreamingContent("");
+          setIsStreamActive(false);
+          setDisplayedContent("");
         }
       })();
     },
-    [getToken, queryClient]
+    [getToken, startTypingAnimation]
   );
 
-  // ── When /new redirects to /chat/:id, open the pending stream ─────────────
+  // ── When navigating /new → /chat/:id, open pending stream ──────────────────
   useEffect(() => {
     if (!isNew && conversationId && pendingStreamConvId.current === conversationId) {
       pendingStreamConvId.current = null;
       openStream(conversationId);
     }
   }, [isNew, conversationId, openStream]);
+
+  // ── Cleanup on unmount ─────────────────────────────────────────────────────
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
   // ── Upload mutation ────────────────────────────────────────────────────────
   const uploadMutation = useMutation({
@@ -283,7 +373,6 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       setInput("");
 
       if (!isNew && conversationId) {
-        // Optimistically add the user bubble immediately
         await queryClient.cancelQueries({ queryKey: ["chat", conversationId] });
         const previousChat = queryClient.getQueryData<ChatHistoryResponse>(["chat", conversationId]);
         const optimisticMsg: Message = {
@@ -314,8 +403,6 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       queryClient.invalidateQueries({ queryKey: ["conversations"] });
 
       if (isNew && data.conversation_id) {
-        // Park the conv ID — the navigation useEffect will pick it up once the
-        // route has settled on /chat/:id and open the SSE stream.
         pendingStreamConvId.current = data.conversation_id;
         router.replace(`/chat/${data.conversation_id}`);
       } else if (conversationId) {
@@ -324,7 +411,8 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     },
     onError: (error: any, _vars, context: any) => {
       toast.error(error.message || "Failed to send message");
-      setStreamingContent("");
+      setIsStreamActive(false);
+      setDisplayedContent("");
       if (context?.previousChat) {
         queryClient.setQueryData(["chat", conversationId], context.previousChat);
       }
@@ -355,7 +443,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const selectedDocument = documents.find((d) => d.id === selectedDocumentId);
   const messages = chatHistory?.messages || [];
 
-/* ─── Document Selection Screen ─────────────────────────────────────────── */
+  /* ─── Document Selection Screen ─────────────────────────────────────────── */
   if (isNew && !selectedDocumentId) {
     return (
       <div className="relative h-full overflow-y-auto bg-background">
@@ -468,7 +556,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     );
   }
 
-/* ─── Chat Screen ────────────────────────────────────────────────────────── */
+  /* ─── Chat Screen ──────────────────────────────────────────────────────── */
   const canSend = input.trim().length > 0;
 
   return (
@@ -564,8 +652,8 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                   className="rounded-lg rounded-bl-sm border border-border px-3.5 py-2.5 text-sm leading-relaxed text-foreground"
                   style={{ background: "var(--muted)" }}
                 >
-                  {/* Typing dots while waiting for first real token */}
-                  {streamingContent === "\u200b" ? (
+                  {/* Typing dots until the first real characters are rendered */}
+                  {displayedContent === "\u200b" || displayedContent === "" ? (
                     <span className="flex gap-1 py-1">
                       {[0, 1, 2].map((i) => (
                         <span
@@ -576,9 +664,8 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                       ))}
                     </span>
                   ) : (
-                    // Render markdown live as tokens arrive
                     <div className="prose prose-sm max-w-none prose-p:leading-6 prose-pre:rounded-md prose-code:text-primary prose-code:bg-primary/10 prose-code:px-1 prose-code:rounded">
-                      <ReactMarkdown>{streamingContent}</ReactMarkdown>
+                      <ReactMarkdown>{displayedContent}</ReactMarkdown>
                     </div>
                   )}
                 </div>

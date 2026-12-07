@@ -122,7 +122,7 @@ def process_chat(
         print(f"🤖: {ai_content}")
 
         # Publish the fallback message as a single token so the client receives it
-        sync_redis_client.publish(channel_name, ai_content)
+        sync_redis_client.publish(channel_name, json.dumps({"token": ai_content}))
 
         # Publish DONE signal — no citations
         done_payload = json.dumps({"done": True, "citations": []})
@@ -174,7 +174,8 @@ def process_chat(
         for chunk in response:
             token = chunk.choices[0].delta.content or ""
             if token:
-                sync_redis_client.publish(channel_name, token)
+                print("token from worker_tasks: ", token)
+                sync_redis_client.publish(channel_name, json.dumps({"token": token}))
                 ai_content += token
 
         print(f"🤖: {ai_content}")
